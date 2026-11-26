@@ -1,6 +1,5 @@
 package com.xiaozhi.communication.message;
 
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -28,7 +27,8 @@ public class MessageSender {
 
     public void sendTtsMessage(ChatSession session, String text, String state) {
         if (session == null || !session.isOpen()) {
-            log.error("ChatSession为null 或者已关闭，请检查！DeviceId: {}, {}, {}, {}", session != null ? session.getDeviceIdOrUnknown() : "unknown", text, Thread.currentThread().getName(), Arrays.toString(Thread.currentThread().getStackTrace()) );
+            // 客户端断连后 LLM/TTS 仍在途属正常现象，降级为 INFO 减噪（见 ISSUE-003/ISSUE-006）
+            log.info("sendTtsMessage跳过发送 - 会话已关闭或为null, DeviceId: {}, state: {}, text: {}", session != null ? session.getDeviceIdOrUnknown() : "unknown", state, text);
             return;
         }
         ObjectNode messageJson = objectMapper.createObjectNode();

@@ -164,6 +164,10 @@ public class Persona {
         private final Instant startedAt;
         private final String userSpeechStoredPath;
         private final double sttDuration;
+        /** 轮次建立时抓取的会话上下文与设备ID：客户端断连后 sessionManager 已移除会话，
+         * 异步收尾/落库不再经 getSession() 查找，避免 NPE 导致对话丢失 */
+        private final DialogueContext dialogueContext;
+        private final String deviceId;
         /** 首 token 时刻，也是助手消息的创建时间 */
         private final AtomicReference<Instant> ttft = new AtomicReference<>(null);
         private final AtomicReference<Phase> phase = new AtomicReference<>(Phase.PREPARING);
@@ -171,12 +175,15 @@ public class Persona {
         private volatile DialogueTurn completedTurn;
 
         private Turn(long turnId, UserMessage userMessage, Instant startedAt,
-                     String userSpeechStoredPath, double sttDuration) {
+                     String userSpeechStoredPath, double sttDuration,
+                     DialogueContext dialogueContext, String deviceId) {
             this.turnId = turnId;
             this.userMessage = userMessage;
             this.startedAt = startedAt;
             this.userSpeechStoredPath = userSpeechStoredPath;
             this.sttDuration = sttDuration;
+            this.dialogueContext = dialogueContext;
+            this.deviceId = deviceId;
         }
     }
 
@@ -195,8 +202,16 @@ public class Persona {
         UserMessage userMessage = turn.userMessage;
         String ownerId = conversation.getOwnerId();
 
+        // 订阅时会话可能已被关闭移除：不再调 LLM，本轮直接收尾
+        ChatSession currentSession = getSession();
+        if (currentSession == null) {
+            log.info("[LLM] 会话已关闭，取消本轮生成 - SessionId: {}, DeviceId: {}", sessionId, turn.deviceId);
+            turn.phase.compareAndSet(Phase.PREPARING, Phase.CLOSED);
+            return Flux.empty();
+        }
+
         // 从 ToolsSessionHolder 获取实时工具列表（包含后注册的设备 MCP 工具）
-        List<ToolCallback> liveTools = getSession().getToolsSessionHolder().getAllFunction();
+        List<ToolCallback> liveTools = currentSession.getToolsSessionHolder().getAllFunction();
 
         // Layer 3: Embedding 预筛选工具子集
         List<ToolCallback> effectiveTools = useFunctionCall ? liveTools : new ArrayList<>();
@@ -214,7 +229,6 @@ public class Persona {
         }
 
         // 构建运行时上下文
-        ChatSession currentSession = getSession();
         String location = currentSession.getDevice() != null ? currentSession.getDevice().getLocation() : null;
         ConversationContext ctx = new ConversationContext(location);
         List<Message> messages = conversation.messages(ctx);
@@ -227,7 +241,7 @@ public class Persona {
             .doOnSubscribe(subscription -> {
                 log.info("[LLM] 开始调用大模型 - SessionId: {}, DeviceId: {}, Model: {}, 消息数: {}, 工具数: {}",
                         sessionId,
-                        getSession().getDeviceIdOrUnknown(),
+                        turn.deviceId,
                         chatModel.getClass().getSimpleName(),
                         messages.size(),
                         effectiveTools.size());
@@ -244,7 +258,7 @@ public class Persona {
                 org.springframework.ai.chat.metadata.ChatResponseMetadata metadata = chatResponse.getMetadata();
                 log.info("[LLM] LLM已返回首句 - SessionId: {}, DeviceId: {}, Model: {}, RequestId: {}",
                         sessionId,
-                        getSession().getDeviceIdOrUnknown(),
+                        turn.deviceId,
                         metadata != null ? metadata.getModel() : null,
                         metadata != null ? metadata.getId() : null);
                 if (player.getOpusRecorder() != null) {
@@ -263,7 +277,7 @@ public class Persona {
             if (!turn.phase.compareAndSet(Phase.GENERATING, Phase.COMPLETED)) {
                 return;
             }
-            DialogueContext.ToolCallSnapshot snapshot = getSession().getDialogueContext().snapshotToolCalls(turn.turnId);
+            DialogueContext.ToolCallSnapshot snapshot = turn.dialogueContext.snapshotToolCalls(turn.turnId);
             if (snapshot == null) {
                 return;
             }
@@ -278,7 +292,7 @@ public class Persona {
             int completionTokens = (usage != null && usage.getCompletionTokens() != null) ? usage.getCompletionTokens() : 0;
             int totalTokens = (usage != null && usage.getTotalTokens() != null) ? usage.getTotalTokens() : 0;
             log.info("[LLM] 大模型对帐 - SessionId: {}, DeviceId: {}, RequestId: {}, Model: {}, PromptTokens: {}, CompletionTokens: {}, TotalTokens: {}",
-                    getSession().getSessionId(), getSession().getDeviceIdOrUnknown(), llmRequestId, llmModel,
+                    sessionId, turn.deviceId, llmRequestId, llmModel,
                     promptTokens, completionTokens, totalTokens);
             DialogueTurn dialogueTurn = buildTurn(turn, assistant, usage, snapshot, false);
             commitTurn(turn, dialogueTurn, snapshot.chains());
@@ -314,7 +328,7 @@ public class Persona {
             if (!turn.phase.compareAndSet(Phase.GENERATING, Phase.CLOSED)) {
                 return;
             }
-            DialogueContext.ToolCallSnapshot snapshot = getSession().getDialogueContext().snapshotToolCalls(turn.turnId);
+            DialogueContext.ToolCallSnapshot snapshot = turn.dialogueContext.snapshotToolCalls(turn.turnId);
             DialogueTurn dialogueTurn = buildTurn(turn, null, null, snapshot, false);
             commitTurn(turn, dialogueTurn, snapshot != null ? snapshot.chains() : List.of());
         }
@@ -406,7 +420,8 @@ public class Persona {
         // 优先收尾打断触发那一刻的轮次；没有记录（从未标记）则取当前轮
         InterruptTarget target = interruptTarget.getAndSet(null);
         Turn turn = target != null ? target.turn() : currentTurn.get();
-        if (turn == null || getSession() == null) {
+        // 会话已关闭也照常收尾：轮次自带 dialogueContext，落库不依赖 getSession()
+        if (turn == null) {
             return;
         }
         String spokenText = target != null ? target.spokenText() : player.spokenText();
@@ -431,7 +446,7 @@ public class Persona {
     }
 
     private void finishInterruptedTurn(Turn turn, String spokenText) {
-        DialogueContext.ToolCallSnapshot snapshot = getSession().getDialogueContext().snapshotToolCalls(turn.turnId);
+        DialogueContext.ToolCallSnapshot snapshot = turn.dialogueContext.snapshotToolCalls(turn.turnId);
         AssistantMessage assistant = StringUtils.hasText(spokenText) ? new AssistantMessage(spokenText) : null;
         DialogueTurn dialogueTurn = buildTurn(turn, assistant, null, snapshot, true);
         commitTurn(turn, dialogueTurn, snapshot != null ? snapshot.chains() : List.of());
@@ -506,6 +521,10 @@ public class Persona {
      */
     public void chat(UserMessage userMessage, boolean useFunctionCall, long epoch){
         ChatSession session = getSession();
+        if (session == null) {
+            log.info("[Chat] 会话已关闭，跳过本轮对话 - SessionId: {}", sessionId);
+            return;
+        }
         // 月度对话额度已用尽：本轮不再进 LLM，只把 limit 消息下发给设备
         if (isDialogueExhausted(session)) {
             return;
@@ -513,7 +532,8 @@ public class Persona {
         Instant now = Instant.now();
         // 用户消息时间取 STT 出结果那一刻（构造时已写入）
         Turn turn = new Turn(now.toEpochMilli(), userMessage, MessageTimeMetadata.getTimeMillis(userMessage),
-                session.getUserAudioStoredPath(), session.getSttDuration());
+                session.getUserAudioStoredPath(), session.getSttDuration(),
+                session.getDialogueContext(), session.getDeviceIdOrUnknown());
         session.getDialogueContext().startTurn(turn.turnId);
         player.resetSpokenSentences();
         player.setOnPlaybackStopped(this::onPlaybackStopped);
